@@ -1,7 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
-import path from 'node:path';
 import type { ToolDefinition } from './types.js';
-import { readJsonFile, writeJsonFile } from './jsonStore.js';
+import { dataPath, readJsonFile, writeJsonFile } from './jsonStore.js';
 
 type UnderstandingLevel = 'introduced' | 'developing' | 'solid';
 
@@ -17,7 +16,7 @@ interface LearningProgressFile {
     concepts: LearningConcept[];
 }
 
-const LEARNING_PROGRESS_PATH = path.resolve('data', 'learning-progress.json');
+const LEARNING_PROGRESS_PATH = dataPath('learning-progress.json');
 
 interface GetLearningProgressInput {
     name?: string;
