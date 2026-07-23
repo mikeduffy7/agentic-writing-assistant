@@ -489,6 +489,31 @@ observed with the old affordability tool: **the tools own exact, narrow
 data (facts, stored state); the model owns synthesis and creative framing
 around it.**
 
+## Where things stand (pinned 2026-07-19)
+
+**Code:** nothing is half-finished. Typecheck is clean, all eight verification
+steps passed, and every capability described above works end to end. PR #1
+(the pivot) is merged; PR #2 (conversation layer, REPL, practice loop) is open
+and awaiting review.
+
+**Local `data/` has real state now**, so a future session starts warm rather
+than cold:
+- `story-bible.json` — one character, Mira Voss
+- `writer-profile.json` — horror / psychological
+- `learning-progress.json` — three-act structure at `"developing"`
+- `practice-log.json` — one "withholding a reveal" session, assessed `landed`
+- `learning-progress.fabricated-backup.json` — the discarded false-pass entry,
+  kept only as evidence of the verification bug described above. Safe to
+  delete; it is not read by anything.
+
+**The most useful next action is a writing one, not a coding one.** The tutor
+ended the last teaching session with a question that never got answered: what
+does planting the Grady story fifteen minutes into *The Shining* let the film
+do later that it couldn't otherwise? It flagged that as the possible real gap —
+comfortable with "the door locks" irreversibility mechanics, untested on
+"information planted early changes how later information lands," which is the
+stated weak spot. Answering that is worth more than the next feature.
+
 ## Open items / not yet built
 
 - [ ] Zod (or similar) validation at the tool-execution boundary — still
