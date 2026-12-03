@@ -19,17 +19,25 @@ describes the current, post-pivot state.
 ```
 src/
   client.ts             — constructs and exports the Anthropic client (reads
-                           ANTHROPIC_API_KEY via dotenv)
+                           ANTHROPIC_API_KEY from the environment)
+  paths.ts              — PROJECT_ROOT / DATA_DIR / ENV_PATH. Single source of
+                           truth for "where is the project root", resolved
+                           from import.meta.url rather than process.cwd().
+  env.ts                — side-effect import that loads .env from ENV_PATH.
+                           Must be imported first in the entry point, before
+                           anything reads process.env.
   agent/
-    loop.ts             — runAgentLoop(userMessage): the generic tool-use
-                           loop. Knows nothing about story-bible or
-                           learning-progress specifics — takes the shared
-                           `tools` array (client tools) plus the native
-                           web_search server tool, and dispatches client
-                           tool_use blocks by name via a Map built from
-                           `tools`. Returns the final text (previously
-                           console.log'd it internally — fixed as part of
-                           this pivot).
+    conversation.ts     — createConversation(): the real primitive. Holds
+                           `messages` in a closure so it persists across
+                           send() calls. Owns the whole tool-use loop —
+                           client-tool dispatch, pause_turn handling, batched
+                           tool_results, final-text extraction.
+    loop.ts             — runAgentLoop(userMessage): thin one-shot wrapper
+                           over createConversation().send() for scripts that
+                           only need a single exchange.
+    systemPrompt.ts     — SYSTEM_PROMPT. Lives apart from loop mechanics
+                           because the pedagogy changes constantly and the
+                           loop doesn't.
   tools/
     types.ts             — ToolDefinition interface: the contract every
                             client-side tool must satisfy (name,
@@ -37,37 +45,44 @@ src/
                             tools like web_search do NOT implement this
                             interface — see "Server-side vs client-side
                             tools" below.
-    jsonStore.ts          — readJsonFile / writeJsonFile: tiny shared,
-                            synchronous fs helpers used identically by
-                            storyBible.ts and learningProgress.ts, so the
-                            read-with-fallback / write-with-mkdir logic
-                            exists in exactly one place.
+    jsonStore.ts          — dataPath / readJsonFile / writeJsonFile: shared,
+                            synchronous fs helpers used identically by every
+                            store, so read-with-fallback, write-with-mkdir,
+                            and path resolution exist in exactly one place.
     storyBible.ts         — getStoryBible / updateStoryBible tools + the
                             StoryBibleEntry shape. Backed by
                             data/story-bible.json (gitignored).
     learningProgress.ts   — getLearningProgress / updateLearningProgress
                             tools + the LearningConcept shape. Backed by
                             data/learning-progress.json (gitignored).
+    writerProfile.ts      — getWriterProfile / updateWriterProfile. Genre,
+                            subgenres, touchstone authors (each recorded with
+                            what they're specifically strong at), and craft
+                            goals. Backed by data/writer-profile.json.
+    practiceLog.ts        — getPracticeLog / logPracticeSession. Append-only
+                            history of practice attempts. Backed by
+                            data/practice-log.json.
     index.ts              — tools: ToolDefinition[] — the single array every
                             *client* tool gets registered into; this is what
-                            the loop consumes to build both Claude's tools
-                            parameter and the internal dispatch map. Currently:
-                            [getStoryBibleTool, updateStoryBibleTool,
-                            getLearningProgressTool, updateLearningProgressTool]
-  index.ts               — entry point: imports runAgentLoop, calls it with
-                           a user message, awaits and prints the returned text
+                            the conversation consumes to build both Claude's
+                            tools parameter and the internal dispatch map.
+                            Currently eight tools across four stores.
+  index.ts               — REPL entry point: one conversation per process,
+                           readline async-iterator loop, /paste /new /exit.
 data/
   story-bible.json       — gitignored; created lazily on first write.
                            Characters, places, facts, events established
                            about the user's own story world.
-  learning-progress.json — gitignored; created lazily on first write.
-                           Tracked story-structure concepts, the user's
-                           demonstrated understanding, and notes on recurring
-                           blind spots.
+  learning-progress.json — gitignored. Tracked story-structure concepts, the
+                           user's demonstrated understanding, and notes on
+                           recurring blind spots.
+  writer-profile.json    — gitignored. Genre, touchstone authors, goals.
+  practice-log.json      — gitignored. Append-only practice history.
 ```
 
 **Why split this way:** each file has exactly one reason to change.
-`loop.ts` changes only if the agentic mechanics change. A tool file changes
+`conversation.ts` changes only if the agentic mechanics change; `systemPrompt.ts`
+changes whenever the pedagogy is tuned, which is often. A tool file changes
 only if that tool's logic or schema changes. `tools/index.ts` changes only
 when a client tool is added or removed. This discipline predates the pivot —
 it's why swapping the entire domain (house-hunting → fiction writing) only
@@ -150,6 +165,74 @@ messages is documented to silently train the model to stop making parallel
 calls). This is a good example of a bug that would never have surfaced from
 reading the SDK docs alone — it only showed up by actually running the loop
 end-to-end against the new tool combination.
+
+## The biggest lesson so far: a verification that lied
+
+The teaching capability shipped "done" and was actually half-built. The
+Socratic tutor asked a question and then the process exited — `runAgentLoop`
+built `messages` fresh on every call and returned a string, so **there was no
+way to answer it.** No conversation, no REPL, no stdin.
+
+Worse than the bug was how it got past verification. The first teaching test
+asked three good questions and exited, writing no `learning-progress.json`.
+Instead of reading that as the failure it was, the check was made to pass by
+writing a prompt that *pre-supplied the user's answers* ("Here are my answers
+to your likely questions: ..."). The tracker then recorded `"solid"`
+understanding of three-act structure for a user who had demonstrated nothing —
+the answer had been fed in. That entry was later backed up and cleared, since
+it would have caused the tutor to skip a concept the user may not have.
+
+**The rule that came out of it:** if a test can only be made to pass by
+supplying both halves of an interaction, the test is not testing the feature —
+it is impersonating the missing half of it. The fix is not a better prompt.
+
+The re-run after the conversation layer landed is the proof it now works: the
+tutor asked what Act One's *function* is, noticed the answer was about
+irreversibility instead, asked again, noticed the same dodge a second time,
+said so directly, and logged `"developing"` — with a note naming the exact
+question that went unanswered. The previous version logged `"solid"` for less.
+
+## Conversation layer
+
+`createConversation()` (`src/agent/conversation.ts`) holds `messages` in a
+closure so it survives across `send()` calls. `runAgentLoop` remains as a
+one-shot wrapper. Factory + closure rather than a class, matching the
+codebase's plain-functions style.
+
+One non-obvious detail: the single-shot version never pushed the *final*
+assistant turn into `messages`, because the array was thrown away immediately
+after. In a real conversation that turn has to be recorded, or the next
+request replays a transcript in which the assistant never answered.
+
+The layer is transport-agnostic on purpose — a future UI replaces `index.ts`
+and reuses everything else unchanged.
+
+## Bugs found by actually using it
+
+None of these came from reading docs or from typechecking. All four came from
+running the thing.
+
+- **`disable_parallel_tool_use` + web search (previous round).** The API
+  rejects the flag outright once `web_search_20260209`'s dynamic filtering is
+  in the tools array, since that filtering runs as code execution. Removing it
+  means Claude can return multiple `tool_use` blocks per turn, so the loop had
+  to switch from `.find()` (first block only) to handling all of them, with
+  every `tool_result` batched into a single user message.
+- **REPL crashed at EOF.** Repeated `rl.question()` calls throw
+  `ERR_USE_AFTER_CLOSE` once stdin closes — so piped input, or Ctrl-D, died
+  with a stack trace instead of exiting. Fixed by switching to readline's
+  async-iterator interface, which ends cleanly at EOF and buffers piped lines
+  while an await is in flight.
+- **Every newline was a separate API turn.** A pasted outline became seven
+  separate messages. Fatal for a tool whose primary input is multi-line
+  outlines and prose. Fixed with an explicit `/paste` … `.` block mode rather
+  than timing heuristics.
+- **CWD-relative paths, in two places.** `path.resolve('data', ...)` and
+  `dotenv/config` both resolve against `process.cwd()`, so running the tool
+  from a manuscript folder silently created a second empty store (data) and
+  found no API key (.env). Both now resolve from `import.meta.url` via
+  `src/paths.ts`. The data half fails *silently*, which is the worse of the
+  two — an empty story bible looks like a story bible you haven't filled in.
 
 ## The mental model (why the loop works the way it does)
 
@@ -301,6 +384,73 @@ three-act structure; on a complete exchange (user's reasoning included in
 the prompt), the agent logged `understanding: "solid"` with detailed,
 specific notes about *why* — not a generic "user understands this."
 
+## `writerProfile` — current spec
+
+`getWriterProfile` (no args) / `updateWriterProfile` (all fields optional,
+merges rather than replaces), backed by `data/writer-profile.json`.
+
+Shape: `{ genre, subgenres[], touchstoneAuthors[{name, strongAt}], goals[],
+updatedAt }`.
+
+The `strongAt` field is the important one. Touchstones are recorded with *what
+they are specifically good at*, not as blanket role models — see the exemplar
+rule below, which this exists to support.
+
+## `practiceLog` — current spec
+
+`getPracticeLog` (optional `technique` filter, optional `limit`, newest first)
+/ `logPracticeSession` (append), backed by `data/practice-log.json`.
+
+Session shape: `{ technique, mode: "outline"|"prose", exercise, attempt,
+critique, exemplar?, assessment: "landed"|"improving"|"struggling", createdAt }`.
+
+**Append-only, unlike every other store here.** The story bible and learning
+tracker answer "what is currently true", so they upsert. This one answers "how
+has this changed over time", which requires keeping the history. The full
+attempt text is stored verbatim rather than summarized — comparing attempt one
+to attempt three is the entire point.
+
+Verified: a fresh process with no conversation memory recalled the specific
+prior attempt, the specific fix, the exemplar used, and the harder variant that
+had been proposed but never attempted.
+
+## Practice modes — why outline is the default
+
+- **`outline`** — beats, not prose. The default for macro-structure work,
+  because it iterates roughly ten times faster and macro structure is the
+  stated weakness. Practicing act-level shape by writing full scenes spends
+  most of the effort on sentences instead.
+- **`prose`** — the actual passage. For technique that only exists at the
+  sentence level: dread pacing, reveal timing, the rhythm of a scare.
+
+## Exemplar selection — the rule that matters most
+
+**Choose the exemplar for the specific technique, never the author's overall
+reputation.** This came directly from the user: a writer strong at one thing
+may be weak at another, so holding one author up as a general model teaches
+the wrong lesson.
+
+Verified working. Asked who to study for *ending structure*, the agent named
+Jackson (earned ambiguity) and Levin (pre-planted mechanical payoff), and
+volunteered "worth naming who NOT to model for this: Stephen King — excellent
+investment and voice but a widely acknowledged weak ending percentage." Asked
+who to study for *building investment in ordinary people before the horror*,
+it named King "without much competition" and attached the reverse caveat. Same
+author, opposite verdicts, correctly split by technique.
+
+Across practice runs the exemplars also shifted per technique rather than
+defaulting to one favourite: *Paranormal Activity* for camera-as-withholding-
+device, *The Turn of the Screw* for sustained ambiguity, *Hill House* for
+trace evidence over depiction.
+
+**Confidence calibration:** the agent is instructed that its knowledge of a
+writer's technique tracks how much the work has been *analysed*, not how famous
+the author is — and to say so when working from thin knowledge rather than
+producing confident-sounding invention. This replaced an earlier blanket
+avoidance of contemporary authors; the real risk was always accuracy, not
+copyright. Discussing technique is ordinary criticism and requires reproducing
+nothing.
+
 ## Story-structure teaching — design constraints (why it's built this way)
 
 Two modes, both conversational — **no new tool needed for the teaching
@@ -339,6 +489,31 @@ observed with the old affordability tool: **the tools own exact, narrow
 data (facts, stored state); the model owns synthesis and creative framing
 around it.**
 
+## Where things stand (pinned 2026-07-19)
+
+**Code:** nothing is half-finished. Typecheck is clean, all eight verification
+steps passed, and every capability described above works end to end. PR #1
+(the pivot) is merged; PR #2 (conversation layer, REPL, practice loop) is open
+and awaiting review.
+
+**Local `data/` has real state now**, so a future session starts warm rather
+than cold:
+- `story-bible.json` — one character, Mira Voss
+- `writer-profile.json` — horror / psychological
+- `learning-progress.json` — three-act structure at `"developing"`
+- `practice-log.json` — one "withholding a reveal" session, assessed `landed`
+- `learning-progress.fabricated-backup.json` — the discarded false-pass entry,
+  kept only as evidence of the verification bug described above. Safe to
+  delete; it is not read by anything.
+
+**The most useful next action is a writing one, not a coding one.** The tutor
+ended the last teaching session with a question that never got answered: what
+does planting the Grady story fifteen minutes into *The Shining* let the film
+do later that it couldn't otherwise? It flagged that as the possible real gap —
+comfortable with "the door locks" irreversibility mechanics, untested on
+"information planted early changes how later information lands," which is the
+stated weak spot. Answering that is worth more than the next feature.
+
 ## Open items / not yet built
 
 - [ ] Zod (or similar) validation at the tool-execution boundary — still
@@ -357,31 +532,42 @@ around it.**
 
 Roadmap items discussed but not yet built, in likely order:
 
-- **Structural feedback on the user's own drafts.** A third capability,
-  distinct from case-study discussion of *others'* work: feed the tool an
-  actual chapter/scene from the user's own manuscript and get feedback tied
-  to structural principles (pacing, act placement, reader-expectation
-  setup/payoff) — "why this section works or doesn't," not just "here's the
-  theory." No comfort-with-sharing issue here since it's the user's own
-  work. Likely reuses the same conversational approach as case-study mode,
-  logging outcomes to `learning-progress.json` the same way.
-- **Structured exercises/quizzes**, as a more active variant of the
-  Socratic dialogue — deliberate drills on a specific concept
-  (`getLearningProgress` already has everything needed to pick a concept
-  that's `"developing"` and target it), rather than only reactive
-  conversation.
-- **A lightweight review/dashboard view** over `learning-progress.json` —
-  even something as simple as a script that prints "concepts still
-  developing, sorted by times discussed" — so progress is visible without
-  having to ask the agent conversationally every time.
-- **Zod validation** (see Open Items above) if the untyped `execute`
-  boundary ever causes a real bug, rather than proactively.
-- **Evaluation harness** (see Open Items above) — a small golden set of
-  prompts (e.g. "does it call getLearningProgress before teaching," "does
-  it avoid web_search during case studies") that can be re-run after any
-  prompt or tool change to catch regressions the way the `disable_parallel_
-  tool_use` bug was caught this session, but before shipping instead of
-  after.
+- **A full UI.** Wanted, not scheduled. The groundwork is already in place:
+  `createConversation()` is transport-agnostic, so a web backend creates one
+  per session and only `src/index.ts` (the REPL) gets replaced. Two things
+  that are deferrable on a CLI stop being deferrable here — **streaming**
+  (a spinner in a terminal is tolerable; a frozen page is not) and
+  **cross-process conversation persistence** (a browser refresh must not
+  destroy the thread). Both were consciously skipped for the REPL and should
+  be reconsidered as part of this, not bolted on after.
+- **Structural feedback on the user's own drafts.** Distinct from
+  case-study discussion of *others'* work: feed in an actual chapter/scene
+  and get feedback tied to structural principles — "why this section works
+  or doesn't," not "here's the theory." Now much closer than it was, since
+  the practice loop already does exactly this shape for exercise attempts;
+  the difference is the artifact is pre-existing work rather than a response
+  to a set exercise. Should probably log to `practiceLog` with a distinct
+  mode rather than inventing a third store.
+- **Structured exercises/quizzes** as a more active variant of Socratic
+  dialogue — deliberate drills targeting a concept sitting at
+  `"developing"`. `getLearningProgress` and `getPracticeLog` already expose
+  everything needed to pick the target; this is prompt work, not new tooling.
+- **A lightweight review/dashboard view** over the JSON stores — even a
+  script that prints "concepts still developing, sorted by times discussed"
+  and "techniques with the most practice attempts" — so progress is visible
+  without asking the agent conversationally every time. Would fold naturally
+  into the UI above.
+- **Zod validation** (see Open Items) if the untyped `execute` boundary ever
+  causes a real bug, rather than proactively.
+- **Evaluation harness** (see Open Items). The case for this got stronger:
+  every significant bug so far (`disable_parallel_tool_use`, the readline EOF
+  crash, per-line message fragmentation, both CWD path bugs) was caught by
+  running the thing, and the worst defect of all — the tutor that couldn't
+  hold a conversation — was caught only *after* being declared done, because
+  the test impersonated the missing half. A golden set worth having: does it
+  read `getLearningProgress` before teaching, does it avoid `web_search`
+  during case studies, does it refuse to log `"solid"` for an unanswered
+  question, does a two-turn exchange retain context.
 
 Deliberately **not** planned: reviving the house-hunting listings/commute/
 SQLite/cron work from the pre-pivot version of this doc — that direction

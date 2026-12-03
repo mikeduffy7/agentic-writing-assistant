@@ -1,7 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
-import path from 'node:path';
 import type { ToolDefinition } from './types.js';
-import { readJsonFile, writeJsonFile } from './jsonStore.js';
+import { dataPath, readJsonFile, writeJsonFile } from './jsonStore.js';
 
 type EntryCategory = 'character' | 'place' | 'fact' | 'event' | 'other';
 
@@ -17,7 +16,7 @@ interface StoryBibleFile {
     entries: StoryBibleEntry[];
 }
 
-const STORY_BIBLE_PATH = path.resolve('data', 'story-bible.json');
+const STORY_BIBLE_PATH = dataPath('story-bible.json');
 
 interface GetStoryBibleInput {
     category?: EntryCategory;

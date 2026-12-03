@@ -1,5 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { DATA_DIR } from '../paths.js';
+
+export function dataPath(filename: string): string {
+    return path.join(DATA_DIR, filename);
+}
 
 export function readJsonFile<T>(filePath: string, fallback: T): T {
     if (!existsSync(filePath)) return fallback;
